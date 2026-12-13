@@ -201,7 +201,10 @@ export default defineConfig(async () => {
       // `HOST` names the interface, as it does most places: unset leaves Vite on
       // loopback, `0.0.0.0` exposes it for reaching the dev server from another
       // device.
-      host: process.env.HOST,
+      // Bind all interfaces (dual-stack IPv4+IPv6). On Windows, binding the
+      // "localhost" name can land on IPv6 `::1` only, while Tauri's readiness
+      // probe dials IPv4 and hangs; `HOST` still overrides for LAN exposure.
+      host: process.env.HOST ?? "0.0.0.0",
       // Vite refuses a `Host` it does not recognise, which stops a page on a name the
       // attacker controls from rebinding that name here and driving `/v1` as its own
       // origin. Addresses are allowed already; only names need listing, so reaching

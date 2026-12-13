@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use log::warn;
+use log::{info, warn};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -581,6 +581,9 @@ pub async fn send_http_request<T: TemplateCallback>(
     params: SendHttpRequestParams<'_, T>,
 ) -> Result<SendHttpRequestResult> {
     let HttpSendInputs { request, environment_chain, runtime_config, cookie_store } = params.inputs;
+    let script_env = crate::script::env_for_scripts(&environment_chain);
+    // Kept for applying script writes after the send; the render below consumes the original.
+    let script_env_chain = environment_chain.clone();
     let (request, auth_context_id) = request.into_parts();
     let storage = params.storage;
     let send_options = runtime_config.send_options();
@@ -609,6 +612,27 @@ pub async fn send_http_request<T: TemplateCallback>(
         hook.prepare_sendable_request(&rendered_request, &auth_context_id, &mut sendable_request)
             .await
             .map_err(SendHttpRequestError::PrepareSendableRequest)?;
+    }
+
+    // Pre-request script runs last, so it sees the authenticated request and its
+    // changes are what actually go on the wire.
+    let mut pre_script_logs = Vec::new();
+    let mut env_changes = std::collections::BTreeMap::new();
+    if !request.pre_request_script.trim().is_empty() {
+        let (ctx, logs, err) = crate::script::run_pre_request(
+            &request.pre_request_script,
+            &sendable_request,
+            script_env.clone(),
+        );
+        for line in &logs {
+            info!("[pre-request] {}", line.message);
+        }
+        pre_script_logs = logs;
+        env_changes.extend(ctx.env_changed.clone());
+        if let Some(err) = err {
+            warn!("Pre-request script failed: {err}");
+        }
+        crate::script::apply_pre_request(&mut sendable_request, &ctx);
     }
 
     let request_content_length = match sendable_request.body.as_ref() {
@@ -811,6 +835,7 @@ pub async fn send_http_request<T: TemplateCallback>(
         response = connected_response;
     }
 
+    let body_file_path = body_path.as_ref().map(|p| p.to_string_lossy().to_string());
     let mut body_file = match body_path {
         Some(path) => {
             let file =
@@ -833,6 +858,8 @@ pub async fn send_http_request<T: TemplateCallback>(
     } else {
         ResponseBody::Returned(Vec::new())
     };
+    // A post-response script reads the body, so keep a copy whatever else does.
+    let mut script_body = Vec::new();
     let mut body_read_error = None;
     let mut written_bytes: usize = 0;
     let mut last_progress_update = started_at;
@@ -873,7 +900,10 @@ pub async fn send_http_request<T: TemplateCallback>(
                 }
                 if let Some(tx) = params.emit_response_body_chunks_to.as_ref() {
                     let _ = tx.send(chunk.to_vec());
-                } else if let ResponseBody::Returned(body) = &mut response_body {
+                }
+                // Kept even when streamed, so a post-response script can read it.
+                script_body.extend_from_slice(chunk);
+                if let ResponseBody::Returned(body) = &mut response_body {
                     body.extend_from_slice(chunk);
                 }
 
@@ -953,7 +983,7 @@ pub async fn send_http_request<T: TemplateCallback>(
     }
 
     let compressed_length = http_response.content_length.unwrap_or(written_bytes as u64);
-    let final_response = HttpResponse {
+    let mut final_response = HttpResponse {
         body_path: response_body_path,
         content_length: Some(usize_to_i32(written_bytes)),
         content_length_compressed: Some(u64_to_i32(compressed_length)),
@@ -961,8 +991,82 @@ pub async fn send_http_request<T: TemplateCallback>(
         elapsed_headers: headers_elapsed,
         elapsed_dns: dns_elapsed.load(Ordering::Relaxed),
         state: HttpResponseState::Closed,
+        script_logs: pre_script_logs,
         ..response
     };
+
+    // Post-response script: assertions on the body we just finished reading.
+    if !request.post_response_script.trim().is_empty() {
+        let body_text = read_response_body_text(
+            &final_response,
+            &response_body,
+            &body_file_path,
+            store.is_some(),
+        )
+        .await
+        .or_else(|| {
+            (!script_body.is_empty()).then(|| String::from_utf8_lossy(&script_body).to_string())
+        });
+        info!(
+            "Post-response script: status={} body_len={}",
+            final_response.status,
+            body_text.as_ref().map(|b| b.len()).unwrap_or(0)
+        );
+        let (tests, logs, post_env_changes, err) = crate::script::run_post_response(
+            &request.post_response_script,
+            final_response.status,
+            final_response.status_reason.clone().unwrap_or_default(),
+            final_response
+                .headers
+                .iter()
+                .map(|h| vec![h.name.clone(), h.value.clone()])
+                .collect(),
+            body_text.clone(),
+            script_env.clone(),
+        );
+        for line in &logs {
+            info!("[post-response] {}", line.message);
+        }
+        if let Some(err) = err {
+            warn!("Post-response script failed: {err}");
+        }
+        final_response.test_results = tests;
+        final_response.script_logs.extend(logs);
+        // Post-response runs last, so its writes win over the pre-script's.
+        env_changes.extend(post_env_changes);
+    }
+
+    // Variables the scripts set outlive the send, so the next request can read them.
+    // A workspace that has never been opened has no environment yet, so create the
+    // base one rather than dropping the write.
+    if !env_changes.is_empty()
+        && let Some(store) = store
+    {
+        let chain = if script_env_chain.is_empty() {
+            let created = store.query_manager.with_tx(|tx| {
+                tx.ensure_base_environment(&request.workspace_id)
+            });
+            match created {
+                Ok(env) => vec![env],
+                Err(e) => {
+                    warn!("Failed to create base environment for script variables: {e}");
+                    Vec::new()
+                }
+            }
+        } else {
+            script_env_chain.clone()
+        };
+
+        for env in crate::script::apply_env_changes(&chain, &env_changes) {
+            let result = store
+                .query_manager
+                .with_tx(|tx| tx.upsert_environment(&env, &store.update_source));
+            if let Err(e) = result {
+                warn!("Failed to persist script environment changes: {e}");
+            }
+        }
+    }
+
     if let Some(store) = store {
         response = store
             .query_manager
@@ -1216,6 +1320,28 @@ fn persist_response_error(
         .map_err(SendHttpRequestError::PersistResponse)
 }
 
+/// The response body as text, for a post-response script: in memory when the
+/// send kept it, otherwise read back from the file it was written to.
+async fn read_response_body_text(
+    response: &HttpResponse,
+    body: &ResponseBody,
+    body_file_path: &Option<String>,
+    persisted: bool,
+) -> Option<String> {
+    if let Some(bytes) = body.returned_bytes() {
+        return Some(String::from_utf8_lossy(bytes).to_string());
+    }
+    // Persisted bodies are on disk; streamed ones were never kept for us, so
+    // this is all there is.
+    if persisted
+        && let Some(path) = response.body_path.as_deref().or(body_file_path.as_deref())
+        && let Ok(bytes) = tokio::fs::read(path).await
+    {
+        return Some(String::from_utf8_lossy(&bytes).to_string());
+    }
+    None
+}
+
 fn sendable_body_length(body: Option<&SendableBody>) -> Option<i32> {
     match body {
         Some(SendableBody::Bytes(bytes)) => Some(usize_to_i32(bytes.len())),
@@ -1304,6 +1430,102 @@ mod tests {
                 ContentEncoding::Identity,
             ))
         }
+    }
+
+    /// Records what a pre-script changed on the way to the executor.
+    struct RecordingExecutor {
+        seen_headers: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl SendRequestExecutor for RecordingExecutor {
+        async fn send(
+            &self,
+            sendable_request: SendableHttpRequest,
+            _event_tx: mpsc::Sender<SenderHttpResponseEvent>,
+            _cookie_behavior: CookieBehavior,
+        ) -> yaak_http::error::Result<yaak_http::sender::HttpResponse> {
+            *self.seen_headers.lock().await = sendable_request.headers.clone();
+            let body_bytes = br#"{"id":7}"#.to_vec();
+            let body: Pin<Box<dyn AsyncRead + Send>> =
+                Box::pin(std::io::Cursor::new(body_bytes.clone()));
+            Ok(yaak_http::sender::HttpResponse::new(
+                200,
+                Some("OK".to_string()),
+                vec![("content-type".to_string(), "application/json".to_string())],
+                Vec::new(),
+                Some(body_bytes.len() as u64),
+                sendable_request.url.clone(),
+                None,
+                Some("HTTP/1.1".to_string()),
+                body,
+                ContentEncoding::Identity,
+            ))
+        }
+    }
+
+    fn scripted_inputs(request: HttpRequest) -> HttpSendInputs {
+        HttpSendInputs {
+            request: ResolvedHttpRequest::assume_resolved(request, String::new()),
+            environment_chain: Vec::new(),
+            runtime_config: HttpSendRuntimeConfig {
+                settings: ResolvedHttpRequestSettings::default(),
+                proxy: HttpConnectionProxySetting::System,
+                dns_overrides: Vec::new(),
+                client_certificates: Vec::new(),
+            },
+            cookie_store: Some(CookieStore::new()),
+        }
+    }
+
+    /// A pre-request script's header addition must reach the executor, and a
+    /// post-response script's tests must land on the response.
+    #[tokio::test]
+    async fn runs_pre_and_post_scripts_around_the_send() {
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let executor = RecordingExecutor { seen_headers: seen.clone() };
+        let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel();
+
+        let result = send_http_request(SendHttpRequestParams {
+            inputs: scripted_inputs(HttpRequest {
+                workspace_id: "wk_test".to_string(),
+                url: "http://localhost/test".to_string(),
+                pre_request_script:
+                "pm.request.headers.add('X-Script', 'yes'); console.log('pre', 1);".to_string(),
+                post_response_script: "console.warn('post', 2); pm.test('ok', () => pm.expect(pm.response.json().id).to.equal(7));"
+                    .to_string(),
+                ..Default::default()
+            }),
+            template_callback: &NoopTemplateCallback,
+            storage: None,
+            emit_events_to: None,
+            emit_response_body_chunks_to: Some(chunk_tx),
+            cancelled_rx: None,
+            existing_response: None,
+            prepare_sendable_request: None,
+            executor: &executor,
+        })
+        .await
+        .expect("send should succeed");
+
+        while chunk_rx.recv().await.is_some() {}
+
+        let headers = seen.lock().await.clone();
+        assert!(
+            headers.iter().any(|(n, v)| n == "X-Script" && v == "yes"),
+            "pre-script header missing: {headers:?}"
+        );
+        assert_eq!(result.response.test_results.len(), 1);
+        assert!(result.response.test_results[0].passed, "{:?}", result.response.test_results);
+
+        // Console output from both scripts lands on the response, in order
+        let logs: Vec<(&str, &str, &str)> = result
+            .response
+            .script_logs
+            .iter()
+            .map(|l| (l.script.as_str(), l.level.as_str(), l.message.as_str()))
+            .collect();
+        assert_eq!(logs, vec![("pre", "log", "pre 1"), ("post", "warn", "post 2")]);
     }
 
     /// The hosted sender runs with no query manager, blob manager, or response directory. Nothing

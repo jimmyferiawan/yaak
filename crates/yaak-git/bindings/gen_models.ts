@@ -101,6 +101,13 @@ export type HttpRequest = {
   settingFollowRedirects: InheritedBoolSetting;
   settingRequestTimeout: InheritedIntSetting;
   settingHttpVersion: InheritedHttpVersionSetting;
+  /**
+   * JavaScript run before the request is sent. Mutations it makes to the
+   * request (URL, headers, body) apply to the outgoing request.
+   */
+  preRequestScript: string;
+  /** JavaScript run after the response arrives, usually to assert on it. */
+  postResponseScript: string;
 };
 
 export type HttpRequestHeader = { enabled?: boolean; name: string; value: string; id?: string };

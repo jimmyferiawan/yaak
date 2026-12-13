@@ -51,6 +51,7 @@ import { HttpAuthenticationEditor } from "./HttpAuthenticationEditor";
 import { MarkdownEditor } from "./MarkdownEditor";
 import { countOverriddenSettings, ModelSettingsEditor } from "./ModelSettingsEditor";
 import { RequestMethodDropdown } from "./RequestMethodDropdown";
+import { ScriptEditor } from "./ScriptEditor";
 import { UrlParametersEditor } from "./UrlParameterEditor";
 import { generateId } from "@yaakapp-internal/lib/generateId";
 
@@ -70,6 +71,7 @@ const TAB_PARAMS = "params";
 const TAB_HEADERS = "headers";
 const TAB_AUTH = "auth";
 const TAB_SETTINGS = "settings";
+const TAB_SCRIPTS = "scripts";
 const TAB_DESCRIPTION = "description";
 const TABS_STORAGE_KEY = "http_request_tabs";
 
@@ -91,6 +93,9 @@ export function HttpRequestPane({ style, fullHeight, className, activeRequest }:
   const headersTab = useHeadersTab(TAB_HEADERS, activeRequest);
   const inheritedHeaders = useInheritedHeaders(activeRequest);
   const numSettingsOverrides = countOverriddenSettings(activeRequest);
+  const hasScripts =
+    activeRequest.preRequestScript.trim().length > 0 ||
+    activeRequest.postResponseScript.trim().length > 0;
 
   // Listen for event to focus the params tab (e.g., when clicking a :param in the URL)
   useRequestEditorEvent(
@@ -338,6 +343,35 @@ export function HttpRequestPane({ style, fullHeight, className, activeRequest }:
     () => [
       {
         tab: {
+          value: TAB_SCRIPTS,
+          label: "Scripts",
+          rightSlot: hasScripts && <CountBadge count={true} />,
+        },
+        content: (
+          <div className="grid grid-rows-2 h-full min-h-0">
+            <div className="grid grid-rows-[auto_minmax(0,1fr)] h-full min-h-0 border-b border-border-subtle">
+              <h3 className="text-sm font-medium text-text-subtle px-3 pt-2">Pre-request</h3>
+              <ScriptEditor
+                request={activeRequest}
+                field="preRequestScript"
+                placeholder="Runs before sending. Use pm.environment.get/set and pm.request."
+                forceUpdateKey={updateKey}
+              />
+            </div>
+            <div className="grid grid-rows-[auto_minmax(0,1fr)] h-full min-h-0">
+              <h3 className="text-sm font-medium text-text-subtle px-3 pt-2">Post-response</h3>
+              <ScriptEditor
+                request={activeRequest}
+                field="postResponseScript"
+                placeholder="Runs after the response. Use pm.response and pm.test()."
+                forceUpdateKey={updateKey}
+              />
+            </div>
+          </div>
+        ),
+      },
+      {
+        tab: {
           value: TAB_SETTINGS,
           label: "Settings",
           rightSlot: <CountBadge count={numSettingsOverrides} />,
@@ -374,7 +408,7 @@ export function HttpRequestPane({ style, fullHeight, className, activeRequest }:
         ),
       },
     ],
-    [activeRequest, hasDescription, numSettingsOverrides, updateKey],
+    [activeRequest, hasDescription, hasScripts, numSettingsOverrides, updateKey],
   );
 
   const renderBody = useCallback(

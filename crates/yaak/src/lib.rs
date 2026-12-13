@@ -3,6 +3,7 @@ pub mod import;
 mod import_templates;
 pub mod plugin_events;
 pub mod response_body;
+pub mod script;
 pub mod send;
 
 pub use error::Error;

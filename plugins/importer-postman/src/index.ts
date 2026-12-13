@@ -178,6 +178,7 @@ export function convertPostman(contents: string): ImportPluginResponse | undefin
         bodyType: bodyPatch.bodyType,
         sortPriority: sortPriorityIndex++,
         headers,
+        ...importScripts(r.event),
         ...requestAuth,
       };
       trackSourceKey(request.id, v, "item");
@@ -196,6 +197,25 @@ export function convertPostman(contents: string): ImportPluginResponse | undefin
   ) as PartialImportResources;
 
   return { resources, sourceKeys };
+}
+
+function importScripts(
+  rawEvent: unknown,
+): Pick<HttpRequest, "preRequestScript" | "postResponseScript"> {
+  let preRequestScript = "";
+  let postResponseScript = "";
+
+  for (const ev of toArray<Record<string, unknown>>(rawEvent)) {
+    const listen = typeof ev.listen === "string" ? ev.listen : "";
+    const script = toRecord(ev.script);
+    const lines = toArray<string>(script.exec).filter((l) => typeof l === "string");
+    if (lines.length === 0) continue;
+    const code = lines.join("\n");
+    if (listen === "prerequest") preRequestScript = code;
+    else if (listen === "test") postResponseScript = code;
+  }
+
+  return { preRequestScript, postResponseScript };
 }
 
 function convertUrl(rawUrl: unknown): Pick<HttpRequest, "url" | "urlParameters"> {

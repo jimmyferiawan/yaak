@@ -217,6 +217,13 @@ export type HttpRequest = {
   settingFollowRedirects: InheritedBoolSetting;
   settingRequestTimeout: InheritedIntSetting;
   settingHttpVersion: InheritedHttpVersionSetting;
+  /**
+   * JavaScript run before the request is sent. Mutations it makes to the
+   * request (URL, headers, body) apply to the outgoing request.
+   */
+  preRequestScript: string;
+  /** JavaScript run after the response arrives, usually to assert on it. */
+  postResponseScript: string;
 };
 
 export type HttpRequestHeader = { enabled?: boolean; name: string; value: string; id?: string };
@@ -243,7 +250,17 @@ export type HttpResponse = {
   state: HttpResponseState;
   url: string;
   version: string | null;
+  /** Results of `pm.test(...)` calls from the request's post-response script. */
+  testResults: Array<HttpResponseTestResult>;
+  /** Everything the request's scripts wrote with `console.*`. */
+  scriptLogs: Array<ScriptLog>;
 };
+
+/** One assertion collected from a request's post-response script. */
+export type HttpResponseTestResult = { name: string; passed: boolean; error: string | null };
+
+/** One `console.*` line from a request script. */
+export type ScriptLog = { script: string; level: string; message: string };
 
 export type HttpResponseEvent = {
   model: "http_response_event";

@@ -31,6 +31,7 @@ import { HttpResponseTimeline } from "./HttpResponseTimeline";
 import { RecentHttpResponsesDropdown } from "./RecentHttpResponsesDropdown";
 import { EventStreamViewer } from "./responseViewers/EventStreamViewer";
 import { RecentFiltersDropdown } from "./responseViewers/RecentFiltersDropdown";
+import { ScriptTests } from "./ScriptTests";
 
 interface Props {
   style?: CSSProperties;
@@ -39,6 +40,7 @@ interface Props {
 }
 
 const TAB_TIMELINE = "timeline";
+const TAB_TESTS = "tests";
 
 export type TimelineViewMode = "timeline" | "text";
 
@@ -68,6 +70,8 @@ export function HttpResponsePane({ style, className, activeRequestId }: Props) {
   const body = useResponseBodyLoader(activeResponse ?? null);
   const requestBody = useRequestBodyLoader(activeResponse ?? null);
   const textViewer = useResponseTextViewerExtras(activeResponse ?? null);
+  const tests = activeResponse?.testResults ?? [];
+  const scriptLogs = activeResponse?.scriptLogs ?? [];
 
   const responseView = useMemo(
     () => (activeResponse == null ? null : httpResponseToView(activeResponse, responseEvents.data)),
@@ -96,8 +100,23 @@ export function HttpResponsePane({ style, className, activeRequestId }: Props) {
                 <HttpResponseTimeline response={activeResponse} viewMode={timelineViewMode} />
               ),
             },
+            {
+              tab: {
+                value: TAB_TESTS,
+                label: "Tests",
+                rightSlot: <CountBadge count={tests.length + scriptLogs.length} />,
+              },
+              content: <ScriptTests results={tests} logs={scriptLogs} />,
+            },
           ],
-    [activeResponse, responseEvents.data?.length, setTimelineViewMode, timelineViewMode],
+    [
+      activeResponse,
+      responseEvents.data?.length,
+      setTimelineViewMode,
+      timelineViewMode,
+      tests,
+      scriptLogs,
+    ],
   );
 
   const renderBodyViewer = useCallback(

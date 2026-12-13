@@ -1,10 +1,4 @@
 use crate::error::Result;
-use crate::models::HttpRequestIden::{
-    Authentication, AuthenticationType, Body, BodyType, CreatedAt, Description, FolderId, Headers,
-    Method, Name, SettingFollowRedirects, SettingHttpVersion, SettingRequestTimeout,
-    SettingSendCookies, SettingStoreCookies, SettingValidateCertificates, SortPriority, UpdatedAt,
-    Url, UrlParameters, WorkspaceId,
-};
 use crate::util::generate_prefixed_id;
 use chrono::{NaiveDateTime, Utc};
 use rusqlite::Row;
@@ -1349,6 +1343,8 @@ impl Default for HttpRequest {
             setting_follow_redirects: InheritedBoolSetting::default(),
             setting_request_timeout: InheritedIntSetting::default(),
             setting_http_version: InheritedHttpVersionSetting::default(),
+            pre_request_script: Default::default(),
+            post_response_script: Default::default(),
         }
     }
 }
@@ -1386,6 +1382,11 @@ pub struct HttpRequest {
     pub setting_follow_redirects: InheritedBoolSetting,
     pub setting_request_timeout: InheritedIntSetting,
     pub setting_http_version: InheritedHttpVersionSetting,
+    /// JavaScript run before the request is sent. Mutations it makes to the
+    /// request (URL, headers, body) apply to the outgoing request.
+    pub pre_request_script: String,
+    /// JavaScript run after the response arrives, usually to assert on it.
+    pub post_response_script: String,
 }
 
 impl UpsertModelInfo for HttpRequest {
@@ -1413,6 +1414,7 @@ impl UpsertModelInfo for HttpRequest {
         self,
         source: &UpdateSource,
     ) -> DbResult<Vec<(impl IntoIden + Eq, impl Into<SimpleExpr>)>> {
+        use HttpRequestIden::*;
         Ok(vec![
             (CreatedAt, upsert_date(source, self.created_at)),
             (UpdatedAt, upsert_date(source, self.updated_at)),
@@ -1438,10 +1440,13 @@ impl UpsertModelInfo for HttpRequest {
             (SettingFollowRedirects, serde_json::to_string(&self.setting_follow_redirects)?.into()),
             (SettingRequestTimeout, serde_json::to_string(&self.setting_request_timeout)?.into()),
             (SettingHttpVersion, serde_json::to_string(&self.setting_http_version)?.into()),
+            (PreRequestScript, self.pre_request_script.into()),
+            (PostResponseScript, self.post_response_script.into()),
         ])
     }
 
     fn update_columns() -> Vec<impl IntoIden> {
+        use HttpRequestIden::*;
         vec![
             UpdatedAt,
             WorkspaceId,
@@ -1463,6 +1468,8 @@ impl UpsertModelInfo for HttpRequest {
             SettingFollowRedirects,
             SettingRequestTimeout,
             SettingHttpVersion,
+            PreRequestScript,
+            PostResponseScript,
         ]
     }
 
@@ -1504,6 +1511,8 @@ impl UpsertModelInfo for HttpRequest {
             setting_request_timeout: serde_json::from_str(&setting_request_timeout)
                 .unwrap_or_default(),
             setting_http_version: serde_json::from_str(&setting_http_version).unwrap_or_default(),
+            pre_request_script: row.get("pre_request_script")?,
+            post_response_script: row.get("post_response_script")?,
         })
     }
 }
@@ -1969,6 +1978,32 @@ pub struct HttpResponse {
     pub state: HttpResponseState,
     pub url: String,
     pub version: Option<String>,
+    /// Results of `pm.test(...)` calls from the request's post-response script.
+    pub test_results: Vec<HttpResponseTestResult>,
+    /// Everything the request's scripts wrote with `console.*`.
+    pub script_logs: Vec<ScriptLog>,
+}
+
+/// One assertion collected from a request's post-response script.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export, export_to = "gen_models.ts")]
+pub struct HttpResponseTestResult {
+    pub name: String,
+    pub passed: bool,
+    pub error: Option<String>,
+}
+
+/// One `console.*` line from a request script.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export, export_to = "gen_models.ts")]
+pub struct ScriptLog {
+    /// Which script wrote it: `"pre"` or `"post"`.
+    pub script: String,
+    /// `log`, `info`, `warn`, or `error`.
+    pub level: String,
+    pub message: String,
 }
 
 impl UpsertModelInfo for HttpResponse {
@@ -2018,6 +2053,8 @@ impl UpsertModelInfo for HttpResponse {
             (Url, self.url.into()),
             (Version, self.version.into()),
             (RequestContentLength, self.request_content_length.into()),
+            (TestResults, serde_json::to_string(&self.test_results)?.into()),
+            (ScriptLogs, serde_json::to_string(&self.script_logs)?.into()),
         ])
     }
 
@@ -2040,6 +2077,8 @@ impl UpsertModelInfo for HttpResponse {
             HttpResponseIden::StatusReason,
             HttpResponseIden::Url,
             HttpResponseIden::Version,
+            HttpResponseIden::TestResults,
+            HttpResponseIden::ScriptLogs,
         ]
     }
 
@@ -2073,6 +2112,14 @@ impl UpsertModelInfo for HttpResponse {
             request_content_length: r.get("request_content_length").unwrap_or_default(),
             request_headers: serde_json::from_str(
                 r.get::<_, String>("request_headers").unwrap_or_default().as_str(),
+            )
+            .unwrap_or_default(),
+            test_results: serde_json::from_str(
+                r.get::<_, String>("test_results").unwrap_or_default().as_str(),
+            )
+            .unwrap_or_default(),
+            script_logs: serde_json::from_str(
+                r.get::<_, String>("script_logs").unwrap_or_default().as_str(),
             )
             .unwrap_or_default(),
         })
