@@ -1,3 +1,5 @@
+import { generateId } from "@yaakapp-internal/lib/generateId";
+import { useEffect, useRef, useState } from "react";
 import { acceptLanguages } from "../../lib/data/acceptLanguages";
 import { cacheControlDirectives } from "../../lib/data/cacheControl";
 import { charsets } from "../../lib/data/charsets";
@@ -8,21 +10,26 @@ import { headerNames } from "../../lib/data/headerNames";
 import { mimeTypes } from "../../lib/data/mimetypes";
 import { userAgents } from "../../lib/data/userAgents";
 import { validateHttpHeader } from "../../lib/validateHttpHeader";
-import { CountBadge } from "../CountBadge";
-import { DetailsBanner } from "../DetailsBanner";
 import type { GenericCompletion, GenericCompletionConfig, HostInputProps } from "../EditorHost";
-import { useEditorHost } from "../EditorHost";
 import type { Pair, PairEditorProps } from "../pairs/PairEditor";
-import { PairEditorRow } from "../pairs/PairEditor";
-import { ensurePairId } from "../pairs/PairEditor.util";
 import { PairOrBulkEditor } from "../pairs/PairOrBulkEditor";
-import { HStack } from "../Stacks";
+import { InheritedPairRows } from "./InheritedPairRows";
 import type { HttpPairView } from "./types";
+
+export type HeadersEditorInherited = {
+  rows: {
+    pair: HttpPairView;
+    source: { label: string };
+    action: "override" | "dynamic" | null;
+  }[];
+  resolveName: (name: string) => string | null;
+  override: (pair: HttpPairView, enabled: boolean, id: string) => Promise<string>;
+};
 
 type Props = {
   forceUpdateKey: string;
   headers: HttpPairView[];
-  inheritedHeaders?: HttpPairView[];
+  inheritedHeaders?: HeadersEditorInherited;
   inheritedHeadersLabel?: string;
   stateKey: string;
   onChange?: PairEditorProps["onChange"];
@@ -40,60 +47,47 @@ export function HeadersEditor({
   readOnly,
   forceUpdateKey,
 }: Props) {
-  const { useDetailsBannerStoredValue } = useEditorHost();
-  // Get header names defined at current level (case-insensitive)
-  const currentHeaderNames = new Set(
-    headers.filter((h) => h.name).map((h) => h.name.toLowerCase()),
-  );
-  // Filter inherited headers: must be enabled, have content, and not be overridden by current level
-  const validInheritedHeaders =
-    inheritedHeaders?.filter(
-      (pair) =>
-        pair.enabled &&
-        (pair.name || pair.value) &&
-        !currentHeaderNames.has(pair.name.toLowerCase()),
-    ) ?? [];
-  const hasInheritedHeaders = validInheritedHeaders.length > 0;
+  const rows = inheritedHeaders?.rows ?? [];
+  // Reset the form or bulk editor only after the new row reaches the model.
+  const pending = useRef<string | null>(null);
+  const [overrideKey, setOverrideKey] = useState("");
+  useEffect(() => {
+    const id = pending.current;
+    if (id && headers.some((h) => h.id === id)) {
+      pending.current = null;
+      setOverrideKey(id);
+    }
+  }, [headers]);
+
+  function override(pair: HttpPairView, enabled: boolean) {
+    const id = generateId();
+    pending.current = id;
+    return inheritedHeaders?.override(pair, enabled, id);
+  }
+
+  const headerType = (pair: Pair) => {
+    const resolved = inheritedHeaders ? inheritedHeaders.resolveName(pair.name) : pair.name;
+    return resolved == null || valueType(pair) === "password"
+      ? "password"
+      : valueType({ ...pair, name: resolved });
+  };
   return (
     <div
       className={
-        hasInheritedHeaders
+        rows.length > 0
           ? "@container w-full h-full grid grid-rows-[auto_minmax(0,1fr)] gap-y-1.5"
           : "@container w-full h-full"
       }
     >
-      {hasInheritedHeaders && (
-        <DetailsBanner
-          useStoredValue={useDetailsBannerStoredValue}
-          color="secondary"
-          className="text-sm"
-          summary={
-            <HStack>
-              {inheritedHeadersLabel} <CountBadge count={validInheritedHeaders.length} />
-            </HStack>
-          }
-        >
-          <div className="pb-2">
-            {validInheritedHeaders?.map((pair, i) => (
-              <PairEditorRow
-                key={`${pair.id}.${i}`}
-                index={i}
-                disabled
-                disableDrag
-                className="py-1"
-                pair={ensurePairId(pair)}
-                stateKey={null}
-                nameAutocompleteFunctions
-                nameAutocompleteVariables
-                valueAutocompleteFunctions
-                valueAutocompleteVariables
-              />
-            ))}
-          </div>
-        </DetailsBanner>
-      )}
+      <InheritedPairRows
+        label={inheritedHeadersLabel}
+        rows={rows}
+        sourceLabel={({ source }) => source.label}
+        maskValue={(pair) => headerType(pair) === "password"}
+        onOverride={readOnly ? undefined : ({ pair }, enabled) => override(pair, enabled)}
+      />
       <PairOrBulkEditor
-        forceUpdateKey={forceUpdateKey}
+        forceUpdateKey={forceUpdateKey + overrideKey}
         nameAutocomplete={nameAutocomplete}
         nameAutocompleteFunctions
         nameAutocompleteVariables
@@ -104,7 +98,7 @@ export function HeadersEditor({
         readOnly={readOnly}
         preferenceName="headers"
         stateKey={stateKey}
-        valueType={valueType}
+        valueType={headerType}
         valueAutocomplete={valueAutocomplete}
         valueAutocompleteFunctions
         valueAutocompleteVariables

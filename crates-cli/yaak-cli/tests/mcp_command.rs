@@ -21,13 +21,20 @@ async fn mcp_serves_tools_over_stdio() {
         id: "rq_mcp".to_string(),
         workspace_id: "wk_test".to_string(),
         name: "MCP Send".to_string(),
+        created_at: "2020-01-01T00:00:00".parse().unwrap(),
+        updated_at: "2020-02-01T00:00:00".parse().unwrap(),
         method: "GET".to_string(),
         url: server.url.clone(),
         ..Default::default()
     };
-    query_manager(data_dir)
+    let reader = query_manager(data_dir);
+    reader
         .with_tx(|tx| tx.upsert_http_request(&request, &UpdateSource::Sync))
         .expect("Failed to seed request");
+    assert_eq!(
+        reader.connect().get_http_request(&request.id).unwrap().updated_at,
+        request.updated_at
+    );
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_yaak"))
         .arg("--data-dir")
@@ -54,11 +61,17 @@ async fn mcp_serves_tools_over_stdio() {
         serde_json::from_str::<Value>(&text).unwrap()
     };
 
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 15);
+    let tools = client.list_all_tools().await.unwrap();
+    assert!(tools.iter().any(|t| t.name == "send_folder"));
+    assert!(tools.iter().any(|t| t.name == "list_environments"));
+    assert_eq!(call("list_environments", json!({})).await, json!([]));
     assert_eq!(
         call("list_workspaces", json!({})).await,
         json!([{ "id": "wk_test", "name": "Seed Workspace" }])
     );
+    call("update_http_request", json!({ "id": "rq_mcp", "name": "Renamed" })).await;
+    common::assert_request_edit(&reader, &request, "mcp");
+
     let response = call("send_http_request", json!({ "id": "rq_mcp" })).await;
     assert_eq!(response["status"], 200);
     assert_eq!(response["requestId"], "rq_mcp");
@@ -106,7 +119,7 @@ fn marker_server() -> (String, std::sync::mpsc::Receiver<String>) {
 async fn mcp_send_settings_reach_template_functions() {
     use yaak_models::models::{
         Cookie, CookieDomain, CookieExpires, CookieJar, Environment, EnvironmentVariable,
-        HttpRequestHeader,
+        HttpRequestHeader, HttpUrlParameter, Workspace,
     };
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -122,6 +135,33 @@ async fn mcp_send_settings_reach_template_functions() {
     let override_id = query_manager(data_dir)
         .with_tx(|db| {
             let source = &UpdateSource::Sync;
+            db.upsert_workspace(
+                &Workspace {
+                    headers: vec![
+                        header("X-${[ marker ]}", "parent"),
+                        header("X-Once-${[ uuid.v4() ]}", "dynamic"),
+                    ],
+                    url_parameters: vec![
+                        HttpUrlParameter {
+                            name: "env".into(),
+                            value: "${[ marker ]}".into(),
+                            ..Default::default()
+                        },
+                        HttpUrlParameter {
+                            name: ":id".into(),
+                            value: "shared".into(),
+                            ..Default::default()
+                        },
+                        HttpUrlParameter {
+                            name: "scope".into(),
+                            value: "outer".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..db.get_workspace("wk_test")?
+                },
+                source,
+            )?;
             let vars = |value: &str| {
                 vec![EnvironmentVariable {
                     enabled: true,
@@ -167,8 +207,23 @@ async fn mcp_send_settings_reach_template_functions() {
                     id: "rq_inner".into(),
                     workspace_id: "wk_test".into(),
                     method: "GET".into(),
-                    url: format!("{url}/inner"),
-                    headers: vec![header("X-Environment", "${[ marker ]}")],
+                    url: format!("{url}/inner/:id"),
+                    url_parameters: vec![
+                        HttpUrlParameter {
+                            name: ":id".into(),
+                            value: "42".into(),
+                            ..Default::default()
+                        },
+                        HttpUrlParameter {
+                            name: "scope".into(),
+                            enabled: false,
+                            ..Default::default()
+                        },
+                    ],
+                    headers: vec![
+                        header("X-Environment", "${[ marker ]}"),
+                        HttpRequestHeader { enabled: false, ..header("x-CHOSEN", "disabled") },
+                    ],
                     ..Default::default()
                 },
                 source,
@@ -184,6 +239,7 @@ async fn mcp_send_settings_reach_template_functions() {
                             "X-Nested",
                             "${[ response.body.raw(request='rq_inner', behavior='always') ]}",
                         ),
+                        header("x-chosen", "local"),
                         header("X-Cookie", "${[ cookie.value(name='session') ]}"),
                     ],
                     ..Default::default()
@@ -215,7 +271,16 @@ async fn mcp_send_settings_reach_template_functions() {
         .unwrap();
     assert_ne!(result.is_error, Some(true), "{result:?}");
 
-    let outer = received.iter().find(|r| r.starts_with("get /outer")).unwrap();
+    // The response template renders then sends the inner request. Its disabled
+    // row must keep blocking the workspace value on the second pass.
+    let inner = received.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(inner.starts_with("get /inner/42?env=chosen http/"), "{inner}");
+    let outer = received.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(outer.starts_with("get /outer?env=chosen&%3aid=shared&scope=outer http/"), "{outer}");
+    assert_eq!(inner.matches("x-once-").count(), 1, "{inner}");
+    assert!(!inner.contains("x-chosen:"), "{inner}");
+    assert_eq!(outer.matches("x-chosen:").count(), 1);
+    assert!(outer.contains("x-chosen: local"), "{outer}");
     assert!(outer.contains("x-nested: chosen\r\n"), "{outer}");
     assert!(outer.contains("x-cookie: from-jar\r\n"), "{outer}");
 
@@ -266,7 +331,10 @@ async fn mcp_show_toast_prints_the_message_to_stderr() {
 
 /// Spawns `yaak mcp --http` with `args` and returns the child, the URL it
 /// printed, and the token it printed or was given.
-async fn spawn_http(data_dir: &std::path::Path, args: &[&str]) -> (tokio::process::Child, String, String) {
+async fn spawn_http(
+    data_dir: &std::path::Path,
+    args: &[&str],
+) -> (tokio::process::Child, String, String) {
     use tokio::io::AsyncBufReadExt;
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_yaak"))
@@ -334,6 +402,7 @@ async fn mcp_http_requires_the_token() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let data_dir = temp_dir.path();
     seed_workspace(data_dir, "wk_test");
+    let base = query_manager(data_dir).with_tx(|db| db.ensure_base_environment("wk_test")).unwrap();
     let (mut child, url, token) = spawn_http(data_dir, &["--token", "s3cret"]).await;
     assert_eq!(token, "s3cret");
     assert!(url.starts_with("http://127.0.0.1:"), "{url}");
@@ -363,8 +432,30 @@ async fn mcp_http_requires_the_token() {
     let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
     let (status, _, body) = post(&client, &url, auth, Some(&session), list).await;
     assert_eq!(status, reqwest::StatusCode::OK);
-    let tools = body.unwrap()["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 15);
+    let body = body.unwrap();
+    let tools = body["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "send_folder"));
+    assert!(tools.iter().any(|tool| tool["name"] == "list_environments"));
+
+    let list = json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "list_environments", "arguments": {"workspaceId": "wk_test"}}
+    });
+    let (status, _, _) = post(&client, &url, None, Some(&session), list.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+    let (status, _, body) = post(&client, &url, auth, Some(&session), list).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let body = body.unwrap();
+    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    let environments: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(environments[0]["id"], base.id);
+
+    let send = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "send_folder", "arguments": {"folderId": "fl_test"}}
+    });
+    let (status, _, _) = post(&client, &url, None, Some(&session), send).await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
 
     child.kill().await.unwrap();
 }
@@ -390,4 +481,50 @@ async fn mcp_http_generates_a_token() {
     assert_eq!(status, reqwest::StatusCode::OK);
 
     child.kill().await.unwrap();
+}
+
+/// MCP sends and edits (#882's `Mcp` source) end the way back the same as the app's do:
+/// a send settles which content is current, and an edit reaching the saved draft uses it up.
+#[tokio::test]
+async fn mcp_sends_and_edits_end_the_way_back() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let data_dir = temp_dir.path();
+    seed_workspace(data_dir, "wk_test");
+    let server = TestHttpServer::spawn_ok("hello from mcp");
+    let draft_url = format!("{}?draft=1", server.url);
+    common::load_over_a_draft(data_dir, "wk_test", "rq_back", &server.url, &draft_url);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yaak"))
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let io = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+    let client = ().serve(io).await.unwrap();
+    let call = async |name: &'static str, arguments: Value| {
+        let Value::Object(arguments) = arguments else {
+            unreachable!()
+        };
+        let result = client
+            .call_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    };
+    let return_point = || query_manager(data_dir).connect().get_return_point("rq_back");
+
+    call("send_http_request", json!({ "id": "rq_back" })).await;
+    assert!(return_point().is_none(), "an MCP send settles which content is current");
+
+    // Load again over a fresh draft, then put the draft back through MCP
+    common::load_over_a_draft(data_dir, "wk_test", "rq_back", &server.url, &draft_url);
+    call("update_http_request", json!({ "id": "rq_back", "url": draft_url })).await;
+    assert!(return_point().is_none(), "an MCP edit reaching the draft uses the way back up");
+
+    client.cancel().await.unwrap();
+    assert!(child.wait().await.unwrap().success());
 }

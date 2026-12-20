@@ -522,6 +522,7 @@ impl Default for Workspace {
             authentication_type: None,
             description: String::new(),
             headers: Vec::new(),
+            url_parameters: Vec::new(),
             name: String::new(),
             encryption_key_challenge: None,
             setting_validate_certificates: true,
@@ -552,6 +553,7 @@ pub struct Workspace {
     pub authentication_type: Option<String>,
     pub description: String,
     pub headers: Vec<HttpRequestHeader>,
+    pub url_parameters: Vec<HttpUrlParameter>,
     pub name: String,
     pub encryption_key_challenge: Option<String>,
 
@@ -600,6 +602,7 @@ impl UpsertModelInfo for Workspace {
             (Authentication, serde_json::to_string(&self.authentication)?.into()),
             (AuthenticationType, self.authentication_type.into()),
             (Headers, serde_json::to_string(&self.headers)?.into()),
+            (UrlParameters, serde_json::to_string(&self.url_parameters)?.into()),
             (Description, self.description.into()),
             (EncryptionKeyChallenge, self.encryption_key_challenge.into()),
             (SettingFollowRedirects, self.setting_follow_redirects.into()),
@@ -620,6 +623,7 @@ impl UpsertModelInfo for Workspace {
             WorkspaceIden::Authentication,
             WorkspaceIden::AuthenticationType,
             WorkspaceIden::Headers,
+            WorkspaceIden::UrlParameters,
             WorkspaceIden::Description,
             WorkspaceIden::EncryptionKeyChallenge,
             WorkspaceIden::SettingRequestTimeout,
@@ -638,6 +642,7 @@ impl UpsertModelInfo for Workspace {
         Self: Sized,
     {
         let headers: String = row.get("headers")?;
+        let url_parameters: String = row.get("url_parameters")?;
         let authentication: String = row.get("authentication")?;
         let setting_dns_overrides: String = row.get("setting_dns_overrides")?;
         let setting_http_version: String = row.get("setting_http_version")?;
@@ -650,6 +655,7 @@ impl UpsertModelInfo for Workspace {
             description: row.get("description")?,
             encryption_key_challenge: row.get("encryption_key_challenge")?,
             headers: serde_json::from_str(&headers).unwrap_or_default(),
+            url_parameters: serde_json::from_str(&url_parameters).unwrap_or_default(),
             authentication: serde_json::from_str(&authentication).unwrap_or_default(),
             authentication_type: row.get("authentication_type")?,
             setting_follow_redirects: row.get("setting_follow_redirects")?,
@@ -1120,6 +1126,7 @@ impl Default for Folder {
             authentication_type: None,
             description: String::new(),
             headers: Vec::new(),
+            url_parameters: Vec::new(),
             name: String::new(),
             sort_priority: 0.0,
             setting_send_cookies: InheritedBoolSetting::default(),
@@ -1154,6 +1161,7 @@ pub struct Folder {
     pub authentication_type: Option<String>,
     pub description: String,
     pub headers: Vec<HttpRequestHeader>,
+    pub url_parameters: Vec<HttpUrlParameter>,
     pub name: String,
     pub sort_priority: f64,
     pub setting_send_cookies: InheritedBoolSetting,
@@ -1199,6 +1207,7 @@ impl UpsertModelInfo for Folder {
             (Authentication, serde_json::to_string(&self.authentication)?.into()),
             (AuthenticationType, self.authentication_type.into()),
             (Headers, serde_json::to_string(&self.headers)?.into()),
+            (UrlParameters, serde_json::to_string(&self.url_parameters)?.into()),
             (Description, self.description.into()),
             (Name, self.name.trim().into()),
             (SortPriority, self.sort_priority.into()),
@@ -1225,6 +1234,7 @@ impl UpsertModelInfo for Folder {
             FolderIden::Authentication,
             FolderIden::AuthenticationType,
             FolderIden::Headers,
+            FolderIden::UrlParameters,
             FolderIden::Description,
             FolderIden::FolderId,
             FolderIden::SortPriority,
@@ -1243,6 +1253,7 @@ impl UpsertModelInfo for Folder {
         Self: Sized,
     {
         let headers: String = row.get("headers")?;
+        let url_parameters: String = row.get("url_parameters")?;
         let authentication: String = row.get("authentication")?;
         let setting_send_cookies: String = row.get("setting_send_cookies")?;
         let setting_store_cookies: String = row.get("setting_store_cookies")?;
@@ -1262,6 +1273,7 @@ impl UpsertModelInfo for Folder {
             name: row.get("name")?,
             description: row.get("description")?,
             headers: serde_json::from_str(&headers).unwrap_or_default(),
+            url_parameters: serde_json::from_str(&url_parameters).unwrap_or_default(),
             authentication_type: row.get("authentication_type")?,
             authentication: serde_json::from_str(&authentication).unwrap_or_default(),
             setting_send_cookies: serde_json::from_str(&setting_send_cookies).unwrap_or_default(),
@@ -1552,6 +1564,8 @@ pub struct WebsocketConnection {
     pub state: WebsocketConnectionState,
     pub status: i32,
     pub url: String,
+    /// The request version this connection was opened from, when one was captured.
+    pub version_id: Option<String>,
 }
 
 impl UpsertModelInfo for WebsocketConnection {
@@ -1591,6 +1605,7 @@ impl UpsertModelInfo for WebsocketConnection {
             (State, serde_json::to_value(&self.state)?.as_str().into()),
             (Status, self.status.into()),
             (Url, self.url.into()),
+            (VersionId, self.version_id.into()),
         ])
     }
 
@@ -1603,6 +1618,7 @@ impl UpsertModelInfo for WebsocketConnection {
             WebsocketConnectionIden::State,
             WebsocketConnectionIden::Status,
             WebsocketConnectionIden::Url,
+            WebsocketConnectionIden::VersionId,
         ]
     }
 
@@ -1625,6 +1641,7 @@ impl UpsertModelInfo for WebsocketConnection {
             error: row.get("error")?,
             state: serde_json::from_str(format!(r#""{state}""#).as_str()).unwrap(),
             status: row.get("status")?,
+            version_id: row.get("version_id").unwrap_or_default(),
         })
     }
 }
@@ -1982,6 +1999,8 @@ pub struct HttpResponse {
     pub test_results: Vec<HttpResponseTestResult>,
     /// Everything the request's scripts wrote with `console.*`.
     pub script_logs: Vec<ScriptLog>,
+    /// The request version this response was sent from, when one was captured.
+    pub version_id: Option<String>,
 }
 
 /// One assertion collected from a request's post-response script.
@@ -2055,6 +2074,7 @@ impl UpsertModelInfo for HttpResponse {
             (RequestContentLength, self.request_content_length.into()),
             (TestResults, serde_json::to_string(&self.test_results)?.into()),
             (ScriptLogs, serde_json::to_string(&self.script_logs)?.into()),
+            (VersionId, self.version_id.into()),
         ])
     }
 
@@ -2079,6 +2099,7 @@ impl UpsertModelInfo for HttpResponse {
             HttpResponseIden::Version,
             HttpResponseIden::TestResults,
             HttpResponseIden::ScriptLogs,
+            HttpResponseIden::VersionId,
         ]
     }
 
@@ -2122,6 +2143,7 @@ impl UpsertModelInfo for HttpResponse {
                 r.get::<_, String>("script_logs").unwrap_or_default().as_str(),
             )
             .unwrap_or_default(),
+            version_id: r.get("version_id").unwrap_or_default(),
         })
     }
 }
@@ -2567,6 +2589,8 @@ pub struct GrpcConnection {
     pub state: GrpcConnectionState,
     pub trailers: BTreeMap<String, String>,
     pub url: String,
+    /// The request version this connection was opened from, when one was captured.
+    pub version_id: Option<String>,
 }
 
 impl UpsertModelInfo for GrpcConnection {
@@ -2608,6 +2632,7 @@ impl UpsertModelInfo for GrpcConnection {
             (Error, self.error.as_ref().map(|s| s.as_str()).into()),
             (Trailers, serde_json::to_string(&self.trailers)?.into()),
             (Url, self.url.into()),
+            (VersionId, self.version_id.into()),
         ])
     }
 
@@ -2622,6 +2647,7 @@ impl UpsertModelInfo for GrpcConnection {
             GrpcConnectionIden::Error,
             GrpcConnectionIden::Trailers,
             GrpcConnectionIden::Url,
+            GrpcConnectionIden::VersionId,
         ]
     }
 
@@ -2646,6 +2672,7 @@ impl UpsertModelInfo for GrpcConnection {
             url: row.get("url")?,
             error: row.get("error")?,
             trailers: serde_json::from_str(trailers.as_str()).unwrap_or_default(),
+            version_id: row.get("version_id").unwrap_or_default(),
         })
     }
 }
@@ -3192,6 +3219,154 @@ impl<'s> TryFrom<&Row<'s>> for ImportSourceResource {
             content_hash: r.get("content_hash")?,
         })
     }
+}
+
+/// Why a version was captured. Not a UI label — the frontend decides how to
+/// phrase these — but it is what makes a history readable when debugging.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "gen_models.ts")]
+pub enum ModelVersionReason {
+    Send,
+    Switch,
+    Idle,
+    Restore,
+    /// Reserved: an explicit "save a version now" action, which has no UI yet.
+    Manual,
+}
+
+impl Default for ModelVersionReason {
+    fn default() -> Self {
+        Self::Manual
+    }
+}
+
+/// A point-in-time copy of one request's editable content.
+///
+/// Versions are content-addressed: `content_hash` covers exactly what
+/// `document` holds, and `(model_id, content_hash)` is unique, so capturing the
+/// same content twice returns the row that already exists. That is what lets
+/// every send snapshot unconditionally without growing the table.
+///
+/// Deliberately absent from [`AnyModel`]: versions are local history. They are
+/// not synced, not exported, and not mirrored into the frontend's model store —
+/// the frontend asks for the one version it needs to show.
+impl Default for ModelVersion {
+    fn default() -> Self {
+        Self {
+            model: "model_version".to_string(),
+            id: String::new(),
+            created_at: NaiveDateTime::default(),
+            updated_at: NaiveDateTime::default(),
+            workspace_id: String::new(),
+            model_type: String::new(),
+            model_id: String::new(),
+            content_hash: String::new(),
+            document: Value::Object(Default::default()),
+            reason: ModelVersionReason::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(default, rename_all = "camelCase")]
+#[ts(export, export_to = "gen_models.ts")]
+#[enum_def(table_name = "model_versions")]
+pub struct ModelVersion {
+    #[ts(type = "\"model_version\"")]
+    pub model: String,
+    pub id: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub workspace_id: String,
+
+    /// The `model` field of the versioned model, eg. `http_request`.
+    pub model_type: String,
+    pub model_id: String,
+    pub content_hash: String,
+    #[ts(type = "Record<string, any>")]
+    pub document: Value,
+    pub reason: ModelVersionReason,
+}
+
+impl UpsertModelInfo for ModelVersion {
+    fn table_name() -> impl IntoTableRef + IntoIden {
+        ModelVersionIden::Table
+    }
+
+    fn id_column() -> impl IntoIden + Eq + Clone {
+        ModelVersionIden::Id
+    }
+
+    fn generate_id() -> String {
+        generate_prefixed_id("mv")
+    }
+
+    fn order_by() -> (impl IntoColumnRef, Order) {
+        (ModelVersionIden::CreatedAt, Desc)
+    }
+
+    fn get_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn insert_values(
+        self,
+        source: &UpdateSource,
+    ) -> DbResult<Vec<(impl IntoIden + Eq, impl Into<SimpleExpr>)>> {
+        use ModelVersionIden::*;
+        Ok(vec![
+            (CreatedAt, upsert_date(source, self.created_at)),
+            (UpdatedAt, upsert_date(source, self.updated_at)),
+            (WorkspaceId, self.workspace_id.into()),
+            (ModelType, self.model_type.into()),
+            (ModelId, self.model_id.into()),
+            (ContentHash, self.content_hash.into()),
+            (Document, serde_json::to_string(&self.document)?.into()),
+            (Reason, serde_json::to_value(self.reason)?.as_str().into()),
+        ])
+    }
+
+    fn update_columns() -> Vec<impl IntoIden> {
+        vec![ModelVersionIden::UpdatedAt]
+    }
+
+    fn from_row(row: &Row) -> rusqlite::Result<Self>
+    where
+        Self: Sized,
+    {
+        let document: String = row.get("document")?;
+        let reason: String = row.get("reason")?;
+        Ok(Self {
+            id: row.get("id")?,
+            model: row.get("model")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+            workspace_id: row.get("workspace_id")?,
+            model_type: row.get("model_type")?,
+            model_id: row.get("model_id")?,
+            content_hash: row.get("content_hash")?,
+            document: serde_json::from_str(&document).unwrap_or_default(),
+            reason: serde_json::from_str(format!(r#""{reason}""#).as_str()).unwrap_or_default(),
+        })
+    }
+}
+
+/// One version, next to the request as it stands now.
+///
+/// Both halves come from the same place so they are guaranteed comparable: the
+/// frontend renders them side by side, and `differs` is the same content-hash
+/// comparison the backend uses everywhere else rather than a second opinion
+/// formed in TypeScript.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "gen_models.ts")]
+pub struct RequestVersionComparison {
+    pub version: ModelVersion,
+    /// The live request's editable content, in the same shape as the version's document.
+    #[ts(type = "Record<string, any>")]
+    pub current_document: Value,
+    pub differs: bool,
 }
 
 /// Only used as a `from_row` fallback for an unparseable settings column. The

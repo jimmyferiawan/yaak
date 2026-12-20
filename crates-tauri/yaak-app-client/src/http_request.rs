@@ -8,7 +8,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use tokio::sync::watch::Receiver;
-use yaak::send::{ResponseBody, SendHttpRequestWithPluginsParams, send_http_request_with_plugins};
+use yaak::send::{
+    ResponseBody, SendHttpRequestWithPluginsParams, SendRequestSource,
+    send_http_request_with_plugins,
+};
 use yaak_crypto::manager::EncryptionManager;
 use yaak_http::manager::HttpConnectionManager;
 use yaak_models::models::{CookieJar, Environment, HttpRequest, HttpResponse, HttpResponseState};
@@ -70,6 +73,7 @@ pub struct SentHttpRequest {
 pub async fn send_http_request<R: Runtime>(
     window: &WebviewWindow<R>,
     unrendered_request: &HttpRequest,
+    request_source: SendRequestSource,
     og_response: &HttpResponse,
     environment: Option<Environment>,
     cookie_jar: Option<CookieJar>,
@@ -78,11 +82,14 @@ pub async fn send_http_request<R: Runtime>(
     send_http_request_with_context(
         window,
         unrendered_request,
+        request_source,
         og_response,
         environment,
         cookie_jar,
         cancelled_rx,
         &window.plugin_context(),
+        true, // Includes unsaved GraphQL introspection requests.
+        None,
     )
     .await
 }
@@ -90,11 +97,14 @@ pub async fn send_http_request<R: Runtime>(
 pub async fn send_http_request_with_context<R: Runtime>(
     window: &WebviewWindow<R>,
     unrendered_request: &HttpRequest,
+    request_source: SendRequestSource,
     og_response: &HttpResponse,
     environment: Option<Environment>,
     cookie_jar: Option<CookieJar>,
     cancelled_rx: &Receiver<bool>,
     plugin_context: &PluginContext,
+    inherit_query_parameters: bool,
+    headers_rendered: Option<Vec<bool>>,
 ) -> Result<SentHttpRequest> {
     let app_handle = window.app_handle().clone();
     let update_source = UpdateSource::from_window_label(window.label());
@@ -106,10 +116,13 @@ pub async fn send_http_request_with_context<R: Runtime>(
     let result = send_http_request_inner(
         window,
         unrendered_request,
+        request_source,
         environment,
         cookie_jar,
         cancelled_rx,
         plugin_context,
+        inherit_query_parameters,
+        headers_rendered,
         &mut response_ctx,
     )
     .await;
@@ -141,10 +154,13 @@ pub async fn send_http_request_with_context<R: Runtime>(
 async fn send_http_request_inner<R: Runtime>(
     window: &WebviewWindow<R>,
     unrendered_request: &HttpRequest,
+    request_source: SendRequestSource,
     environment: Option<Environment>,
     cookie_jar: Option<CookieJar>,
     cancelled_rx: &Receiver<bool>,
     plugin_context: &PluginContext,
+    inherit_query_parameters: bool,
+    headers_rendered: Option<Vec<bool>>,
     response_ctx: &mut ResponseContext<R>,
 ) -> Result<SentHttpRequest> {
     let app_handle = window.app_handle().clone();
@@ -159,6 +175,9 @@ async fn send_http_request_inner<R: Runtime>(
         query_manager: app_handle.db_manager().inner(),
         blob_manager: app_handle.blob_manager().inner(),
         request: unrendered_request.clone(),
+        request_source,
+        inherit_query_parameters,
+        headers_rendered,
         environment_id: environment_id.as_deref(),
         update_source: response_ctx.update_source.clone(),
         cookie_jar_id,

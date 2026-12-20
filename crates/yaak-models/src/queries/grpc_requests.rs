@@ -1,9 +1,9 @@
-use super::{conflict_free_name, merge_headers};
+use super::conflict_free_name;
 use crate::client_db::{ClientDb, WriteDb};
 use crate::error::Result;
 use crate::models::{
-    AnyModel, Folder, FolderIden, GrpcRequest, GrpcRequestIden, HttpRequestHeader,
-    ResolvedHttpRequestSettings, ResolvedSetting,
+    AnyModel, Folder, FolderIden, GrpcRequest, GrpcRequestIden, ResolvedHttpRequestSettings,
+    ResolvedSetting,
 };
 use crate::util::UpdateSource;
 use serde_json::Value;
@@ -49,26 +49,6 @@ impl<'a> ClientDb<'a> {
         Ok(self.resolve_auth_for_workspace(&workspace))
     }
 
-    pub fn resolve_metadata_for_grpc_request(
-        &self,
-        grpc_request: &GrpcRequest,
-    ) -> Result<Vec<HttpRequestHeader>> {
-        // Resolved headers should be from furthest to closest ancestor, to override logically.
-        let mut metadata = Vec::new();
-
-        if let Some(folder_id) = grpc_request.folder_id.clone() {
-            let parent_folder = self.get_folder(&folder_id)?;
-            let mut folder_headers = self.resolve_headers_for_folder(&parent_folder)?;
-            metadata.append(&mut folder_headers);
-        } else {
-            let workspace = self.get_workspace(&grpc_request.workspace_id)?;
-            let mut workspace_metadata = self.resolve_headers_for_workspace(&workspace);
-            metadata.append(&mut workspace_metadata);
-        }
-
-        Ok(merge_headers(metadata, grpc_request.metadata.clone()))
-    }
-
     pub fn resolve_settings_for_grpc_request(
         &self,
         grpc_request: &GrpcRequest,
@@ -110,6 +90,7 @@ impl<'a> WriteDb<'a> {
         source: &UpdateSource,
     ) -> Result<GrpcRequest> {
         self.delete_all_grpc_connections_for_request(m.id.as_str(), source)?;
+        self.delete_model_versions_for_model(m.id.as_str())?;
         self.delete(m, source)
     }
 
@@ -145,6 +126,9 @@ impl<'a> WriteDb<'a> {
         grpc_request: &GrpcRequest,
         source: &UpdateSource,
     ) -> Result<GrpcRequest> {
-        self.upsert(grpc_request, source)
+        let request = self.upsert(grpc_request, source)?;
+        self.move_model_versions_to_workspace(&request.id, &request.workspace_id)?;
+        self.settle_return_point(&request.id, &request)?;
+        Ok(request)
     }
 }

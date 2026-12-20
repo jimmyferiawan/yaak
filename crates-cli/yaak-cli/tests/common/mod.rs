@@ -5,9 +5,11 @@ pub mod http_server;
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
 use std::path::Path;
-use yaak_models::models::{Folder, GrpcRequest, HttpRequest, WebsocketRequest, Workspace};
+use yaak_models::models::{
+    AnyModel, Folder, GrpcRequest, HttpRequest, WebsocketRequest, Workspace,
+};
 use yaak_models::query_manager::QueryManager;
-use yaak_models::util::UpdateSource;
+use yaak_models::util::{ModelChangeEvent, UpdateSource};
 
 pub fn cli_cmd(data_dir: &Path) -> Command {
     let mut cmd = cargo_bin_cmd!("yaak");
@@ -57,6 +59,64 @@ pub fn seed_request(data_dir: &Path, workspace_id: &str, request_id: &str) {
     query_manager(data_dir)
         .with_tx(|tx| tx.upsert_http_request(&request, &UpdateSource::Sync))
         .expect("Failed to seed request");
+}
+
+/// Keep the reader open across the child process write, just like the desktop app.
+pub fn assert_request_edit(reader: &QueryManager, before: &HttpRequest, source: &str) {
+    let db = reader.connect();
+    let after = db.get_http_request(&before.id).unwrap();
+    assert_eq!(after.name, "Renamed");
+    assert_eq!(after.created_at, before.created_at);
+    assert!(after.updated_at > before.updated_at);
+
+    let changes = db.list_model_changes_since("", 0, 200).unwrap();
+    let edits: Vec<_> = changes
+        .iter()
+        .filter(|c| {
+            c.payload.model.id() == before.id
+                && matches!(c.payload.change, ModelChangeEvent::Upsert { created: false })
+        })
+        .collect();
+    assert_eq!(edits.len(), 1);
+    let payload = &edits[0].payload;
+    assert_eq!(serde_json::to_value(payload).unwrap()["updateSource"]["type"], source);
+    let AnyModel::HttpRequest(request) = &payload.model else {
+        panic!("expected HTTP request")
+    };
+    assert_eq!(request.name, after.name);
+    assert_eq!(request.updated_at, after.updated_at);
+}
+
+/// What the app does before closing: a request sent at `sent_url`, edited to an unsent
+/// draft at `draft_url`, then the sent version loaded back over it. Leaves the draft as
+/// the request's return point.
+pub fn load_over_a_draft(
+    data_dir: &Path,
+    workspace_id: &str,
+    request_id: &str,
+    sent_url: &str,
+    draft_url: &str,
+) {
+    use yaak_models::models::ModelVersionReason;
+
+    let source = &UpdateSource::Sync;
+    query_manager(data_dir)
+        .with_tx(|db| {
+            let request = db.upsert_http_request(
+                &HttpRequest {
+                    id: request_id.to_string(),
+                    workspace_id: workspace_id.to_string(),
+                    url: sent_url.to_string(),
+                    ..Default::default()
+                },
+                source,
+            )?;
+            let sent = db.snapshot_request_by_id(&request.id, ModelVersionReason::Send)?;
+            db.upsert_http_request(&HttpRequest { url: draft_url.to_string(), ..request }, source)?;
+            db.load_request_version(&sent.id, source)
+        })
+        .expect("Failed to load an older request");
+    assert!(query_manager(data_dir).connect().get_return_point(request_id).is_some());
 }
 
 pub fn seed_folder(data_dir: &Path, workspace_id: &str, folder_id: &str) {

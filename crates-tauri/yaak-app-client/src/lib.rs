@@ -8,7 +8,7 @@ use crate::import::{commit_import, plan_import_data};
 use crate::models_ext::{BlobManagerExt, QueryManagerExt};
 use crate::notifications::YaakNotifier;
 use crate::render::{render_grpc_request, render_template};
-use crate::updates::{UpdateMode, UpdateTrigger, YaakUpdater};
+use crate::updates::{UpdateTrigger, YaakUpdater};
 use crate::uri_scheme::handle_deep_link;
 use error::Result as YaakResult;
 use eventsource_client::{EventParser, SSE};
@@ -28,7 +28,7 @@ use tauri_plugin_log::{Builder, Target, TargetKind, log};
 use tokio::sync::Mutex;
 use tokio::task::block_in_place;
 use tokio::time;
-use yaak::send::ResponseBody;
+use yaak::send::{ResponseBody, SendRequestSource};
 use yaak_commands::resolve::resolve_grpc_request;
 use yaak_commands::responses::locate_response_body;
 use yaak_common::command::new_checked_command;
@@ -40,6 +40,7 @@ use yaak_models::models::{
     CookieJar, Environment, GrpcConnection, GrpcConnectionState, GrpcEvent, GrpcEventType,
     HttpRequest, HttpResponse, HttpResponseState, Workspace,
 };
+use yaak_models::queries::any_request::AnyRequest;
 use yaak_models::util::{BatchUpsertResult, ImportDestination, ImportPlan, UpdateSource};
 use yaak_plugins::events::{
     Color, ErrorResponse, FilterResponse, InternalEvent, InternalEventPayload, PluginContext,
@@ -75,12 +76,10 @@ mod uri_scheme;
 mod window_menu;
 mod ws_ext;
 
-#[cfg(not(any(feature = "cef", feature = "wry")))]
-compile_error!("Enable one Tauri runtime feature: `cef` or `wry`.");
+#[cfg(not(feature = "wry"))]
+compile_error!("Enable the Tauri runtime feature: `wry`.");
 
-#[cfg(feature = "cef")]
-type TauriRuntime = tauri::Cef;
-#[cfg(all(not(feature = "cef"), feature = "wry"))]
+#[cfg(feature = "wry")]
 type TauriRuntime = tauri::Wry;
 
 fn setup_window_menu<R: Runtime>(win: &WebviewWindow<R>) -> Result<()> {
@@ -252,9 +251,13 @@ async fn cmd_grpc_reflect<R: Runtime>(
 
     let plugin_manager = Arc::new(crate::plugins_ext::plugin_manager(&app_handle).await?);
     let encryption_manager = Arc::new((*app_handle.state::<EncryptionManager>()).clone());
+    let headers = window
+        .db()
+        .inherited_headers(&resolved_request.workspace_id, resolved_request.folder_id.as_deref())?;
     let req = render_grpc_request(
         &resolved_request,
         environment_chain,
+        headers,
         &PluginTemplateCallback::new(
             plugin_manager,
             encryption_manager,
@@ -312,9 +315,13 @@ async fn cmd_grpc_go<R: Runtime>(
 
     let plugin_manager = Arc::new(crate::plugins_ext::plugin_manager(&app_handle).await?);
     let encryption_manager = Arc::new((*app_handle.state::<EncryptionManager>()).clone());
+    let headers = window
+        .db()
+        .inherited_headers(&resolved_request.workspace_id, resolved_request.folder_id.as_deref())?;
     let request = render_grpc_request(
         &resolved_request,
         environment_chain.clone(),
+        headers,
         &PluginTemplateCallback::new(
             plugin_manager.clone(),
             encryption_manager.clone(),
@@ -332,6 +339,10 @@ async fn cmd_grpc_go<R: Runtime>(
     let client_cert = find_client_certificate(&request.url, &settings.client_certificates);
 
     let conn = app_handle.with_tx(|tx| {
+        // Capture the stored request, not the rendered one: what a restore should
+        // put back is what the user typed
+        let version_id =
+            tx.snapshot_request_for_send(&AnyRequest::GrpcRequest(unrendered_request.clone()));
         tx.upsert_grpc_connection(
             &GrpcConnection {
                 workspace_id: request.workspace_id.clone(),
@@ -340,6 +351,7 @@ async fn cmd_grpc_go<R: Runtime>(
                 elapsed: 0,
                 state: GrpcConnectionState::Initialized,
                 url: request.url.clone(),
+                version_id,
                 ..Default::default()
             },
             &UpdateSource::from_window_label(window.label()),
@@ -505,7 +517,7 @@ async fn cmd_grpc_go<R: Runtime>(
                 &GrpcEvent {
                     content: format!("Connecting to {}", req.url),
                     event_type: GrpcEventType::ConnectionStart,
-                    metadata: metadata.clone(),
+                    metadata: metadata.iter().cloned().collect(),
                     ..base_event.clone()
                 },
                 &UpdateSource::from_window_label(window.label()),
@@ -967,7 +979,16 @@ async fn cmd_send_ephemeral_request<R: Runtime>(
     });
 
     let sent =
-        send_http_request(&window, &request, &response, environment, cookie_jar, &mut cancel_rx)
+        // No id, so no version either way; it is not a stored row
+        send_http_request(
+            &window,
+            &request,
+            SendRequestSource::Supplied,
+            &response,
+            environment,
+            cookie_jar,
+            &mut cancel_rx,
+        )
             .await?;
 
     // Blanking the request id above is what makes this send unsaved, so the
@@ -1123,9 +1144,12 @@ async fn cmd_send_http_request<R: Runtime>(
         None => None,
     };
 
+    // `request` is the row loaded above, so the version is taken from it rather than
+    // re-read once plugins have started, which an edit could beat
     let r = match send_http_request(
         &window,
         &request,
+        SendRequestSource::Stored,
         &response,
         environment,
         cookie_jar,
@@ -1192,17 +1216,10 @@ async fn cmd_check_for_updates<R: Runtime>(
     window: WebviewWindow<R>,
     yaak_updater: State<'_, Mutex<YaakUpdater>>,
 ) -> YaakResult<bool> {
-    let update_mode = get_update_mode(&window).await?;
-    let settings = window.db().get_settings();
-    Ok(yaak_updater
-        .lock()
-        .await
-        .check_now(&window, update_mode, settings.auto_download_updates, UpdateTrigger::User)
-        .await?)
+    Ok(yaak_updater.lock().await.check_now(&window, UpdateTrigger::User).await?)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-#[cfg_attr(feature = "cef", tauri::cef_entry_point)]
 pub fn run() {
     // GUI apps launched via Finder/launchd inherit a 256 open-file soft limit on macOS
     // (1024 on most Linux desktops). SQLite WAL connections hold ~3 fds each, so raise
@@ -1411,20 +1428,13 @@ pub fn run() {
                         let w = app_handle.get_webview_window(&label).unwrap();
                         let h = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
-                            let settings = w.db().get_settings();
-                            if settings.autoupdate {
-                                time::sleep(Duration::from_secs(3)).await; // Wait a bit so it's not so jarring
-                                let val: State<'_, Mutex<YaakUpdater>> = h.state();
-                                let update_mode = get_update_mode(&w).await.unwrap();
-                                if let Err(e) = val
-                                    .lock()
-                                    .await
-                                    .maybe_check(&w, settings.auto_download_updates, update_mode)
-                                    .await
-                                {
-                                    warn!("Failed to check for updates {e:?}");
-                                }
-                            };
+                            time::sleep(Duration::from_secs(3)).await;
+                            let val: State<'_, Mutex<YaakUpdater>> = h.state();
+                            if let Err(e) =
+                                val.lock().await.check_now(&w, UpdateTrigger::Background).await
+                            {
+                                warn!("Failed to check for updates {e:?}");
+                            }
                         });
                     }
 
@@ -1440,15 +1450,16 @@ pub fn run() {
                         }
                     });
                 }
-                RunEvent::Exit => restart::relaunch_if_requested(),
+                RunEvent::Exit => {
+                    // The single-instance lock is otherwise released only after this handler
+                    // returns, so the relaunched app could find it, hand its launch to this
+                    // dying instance and quit. A no-op where the plugin isn't registered.
+                    tauri_plugin_single_instance::destroy(app_handle);
+                    restart::relaunch_if_requested();
+                }
                 _ => {}
             };
         });
-}
-
-async fn get_update_mode<R: Runtime>(window: &WebviewWindow<R>) -> YaakResult<UpdateMode> {
-    let settings = window.db().get_settings();
-    Ok(UpdateMode::new(settings.update_channel.as_str()))
 }
 
 fn safe_uri(endpoint: &str) -> String {

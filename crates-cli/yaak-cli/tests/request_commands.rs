@@ -7,7 +7,34 @@ use common::{
 };
 use predicates::str::contains;
 use tempfile::TempDir;
-use yaak_models::models::HttpResponseState;
+use yaak_models::models::{HttpRequest, HttpResponseState};
+use yaak_models::util::UpdateSource;
+
+#[test]
+fn request_update_advances_timestamp_and_reaches_app_reader() {
+    let dir = TempDir::new().unwrap();
+    seed_workspace(dir.path(), "wk_test");
+    let reader = query_manager(dir.path());
+    let before = HttpRequest {
+        id: "rq_cli".into(),
+        workspace_id: "wk_test".into(),
+        name: "Original".into(),
+        created_at: "2020-01-01T00:00:00".parse().unwrap(),
+        updated_at: "2020-02-01T00:00:00".parse().unwrap(),
+        ..Default::default()
+    };
+    reader.with_tx(|tx| tx.upsert_http_request(&before, &UpdateSource::Import)).unwrap();
+    assert_eq!(
+        reader.connect().get_http_request(&before.id).unwrap().updated_at,
+        before.updated_at
+    );
+
+    cli_cmd(dir.path())
+        .args(["request", "update", r#"{"id":"rq_cli","name":"Renamed"}"#])
+        .assert()
+        .success();
+    common::assert_request_edit(&reader, &before, "cli");
+}
 
 #[test]
 fn show_and_delete_yes_round_trip() {
@@ -366,4 +393,40 @@ fn request_commands_handle_grpc_and_websocket_requests() {
     let query_manager = query_manager(data_dir);
     assert!(query_manager.connect().get_grpc_request("gr_types").is_err());
     assert!(query_manager.connect().get_websocket_request("wr_types").is_err());
+}
+
+/// A CLI edit (#882's `Cli` source) that puts the saved draft back ends the way back, with
+/// the app closed, and a later CLI edit doesn't bring it back.
+#[test]
+fn a_cli_edit_reaching_the_saved_draft_ends_the_way_back() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let data_dir = temp_dir.path();
+    seed_workspace(data_dir, "wk_test");
+    common::load_over_a_draft(
+        data_dir,
+        "wk_test",
+        "rq_back",
+        "https://example.com/sent",
+        "https://example.com/draft",
+    );
+
+    cli_cmd(data_dir)
+        .args([
+            "request",
+            "update",
+            r#"{"id":"rq_back","url":"https://example.com/draft"}"#,
+        ])
+        .assert()
+        .success();
+    assert!(query_manager(data_dir).connect().get_return_point("rq_back").is_none());
+
+    cli_cmd(data_dir)
+        .args([
+            "request",
+            "update",
+            r#"{"id":"rq_back","url":"https://example.com/later"}"#,
+        ])
+        .assert()
+        .success();
+    assert!(query_manager(data_dir).connect().get_return_point("rq_back").is_none());
 }

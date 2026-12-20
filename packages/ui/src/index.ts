@@ -72,6 +72,7 @@ export {
 export { ConfirmLargeResponse, LARGE_BODY_BYTES } from "./components/http/ConfirmLargeResponse";
 export { FormMultipartEditor } from "./components/http/FormMultipartEditor";
 export { FormUrlencodedEditor } from "./components/http/FormUrlencodedEditor";
+export { InheritedPairRows } from "./components/http/InheritedPairRows";
 export { HeadersEditor } from "./components/http/HeadersEditor";
 export type { HttpRequestPaneViewProps } from "./components/http/HttpRequestPaneView";
 export {
@@ -191,7 +192,11 @@ export {
   SettingsDialog,
 } from "./components/settings/SettingsDialog";
 export type { SettingsGeneralProps } from "./components/settings/SettingsGeneral";
-export { SettingsGeneral, SettingsUpdatesSection } from "./components/settings/SettingsGeneral";
+export {
+  automaticUpdatesEnabled,
+  SettingsGeneral,
+  SettingsUpdatesSection,
+} from "./components/settings/SettingsGeneral";
 export type { SettingsInterfaceProps } from "./components/settings/SettingsInterface";
 export { SettingsInterface } from "./components/settings/SettingsInterface";
 export type { SettingsLicenseProps } from "./components/settings/SettingsLicense";
